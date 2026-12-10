@@ -1,0 +1,517 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+local character = player.Character
+local hum = character:WaitForChild("Humanoid")
+local DefaultFadeIn = 0.1
+local DefaultFadeOut = 0.1
+
+getgenv().Animator6DRest = getgenv().Animator6DRest or setmetatable({}, { __mode = "k" })
+local RestC0 = getgenv().Animator6DRest
+local LocalAssetCache = {}
+local fullModel = nil
+pcall(function()
+	fullModel = game:GetObjects("rbxassetid://107495486817639")[1]
+	if fullModel then
+		fullModel.Parent = workspace
+	end
+end)
+
+local function LoadLocalAsset(id)
+	id = tostring(id):gsub("^rbxassetid://", "")
+	if LocalAssetCache[id] then
+		return LocalAssetCache[id]
+	end
+
+	local found = fullModel and fullModel:FindFirstChild(id, true)
+	if found then
+		LocalAssetCache[id] = found
+		warn("[Animator6D] ✅ Loaded from local cache:", id)
+		return found
+	end
+
+	local ok, obj = pcall(function()
+		return game:GetObjects("rbxassetid://" .. id)[1]
+	end)
+	if ok and obj then
+		LocalAssetCache[id] = obj
+		warn("[Animator6D] ✅ Loaded via GetObjects:", id)
+		return obj
+	end
+
+	warn("[Animator6D] ts is bad, failed to load animation:", id)
+	return nil
+end
+
+local Map = {
+	["Head"] = "Neck",
+	["Torso"] = "RootJoint",
+	["Right Arm"] = "Right Shoulder",
+	["Left Arm"] = "Left Shoulder",
+	["Right Leg"] = "Right Hip",
+	["Left Leg"] = "Left Hip",
+
+	["UpperTorso"] = "Waist",
+	["LowerTorso"] = "Root",
+
+	["RightUpperArm"] = "RightShoulder",
+	["RightLowerArm"] = "RightElbow",
+	["RightHand"] = "RightWrist",
+
+	["LeftUpperArm"] = "LeftShoulder",
+	["LeftLowerArm"] = "LeftElbow",
+	["LeftHand"] = "LeftWrist",
+
+	["RightUpperLeg"] = "RightHip",
+	["RightLowerLeg"] = "RightKnee",
+	["RightFoot"] = "RightAnkle",
+
+	["LeftUpperLeg"] = "LeftHip",
+	["LeftLowerLeg"] = "LeftKnee",
+	["LeftFoot"] = "LeftAnkle",
+}
+
+local EasingStyleMap = {
+	Cubic = "Cubic",
+	CubicV2 = "Cubic",
+	Elastic = "Elastic",
+	Bounce = "Bounce",
+}
+
+local function ResolveEasing(pose)
+	local name = pose.EasingStyle.Name
+
+	if name == "Linear" or name == "Constant" then
+		return name
+	end
+
+	local ok, style = pcall(function()
+		return Enum.EasingStyle[EasingStyleMap[name] or name]
+	end)
+
+	return ok and style or "Linear"
+end
+
+local function ResolveDirection(pose)
+	local ok, direction = pcall(function()
+		return Enum.EasingDirection[pose.EasingDirection.Name]
+	end)
+
+	return ok and direction or Enum.EasingDirection.Out
+end
+
+local function Ease(alpha, style, direction)
+	if style == "Linear" then
+		return alpha
+	end
+
+	if style == "Constant" then
+		return alpha >= 1 and 1 or 0
+	end
+
+	return TweenService:GetValue(alpha, style, direction)
+end
+
+local function ConvertToTable(kfs)
+	if not (kfs and typeof(kfs) == "Instance" and kfs:IsA("KeyframeSequence")) then
+	if typeof(kfs) == "Instance" and kfs:IsA("CurveAnimation") then
+		return ConvertCurve(kfs)
+	end
+		if typeof(kfs) == "Instance" then
+			for _, obj in ipairs(kfs:GetDescendants()) do
+				if obj:IsA("KeyframeSequence") then
+					kfs = obj
+					break
+				end
+			end
+		end
+	end
+
+	assert(kfs and typeof(kfs) == "Instance" and kfs:IsA("KeyframeSequence"), "Expected KeyframeSequence")
+
+	local seq = {}
+	for _, frame in ipairs(kfs:GetKeyframes()) do
+		local entry = { Time = frame.Time, Data = {} }
+		for _, pose in ipairs(frame:GetDescendants()) do
+			if pose:IsA("Pose") and pose.Weight > 0 then
+				entry.Data[pose.Name] = {
+					CFrame = pose.CFrame,
+					Easing = ResolveEasing(pose),
+					Direction = ResolveDirection(pose),
+				}
+			end
+		end
+		table.insert(seq, entry)
+	end
+	table.sort(seq, function(a, b) return a.Time < b.Time end)
+	return seq, kfs.Loop
+end
+
+local function ConvertCurve(curveAnim)
+	local joints = {}
+	local length = 0
+
+	for _, d in ipairs(curveAnim:GetDescendants()) do
+		local isPos = d:IsA("Vector3Curve")
+		local isRot = d:IsA("EulerRotationCurve") or d:IsA("RotationCurve")
+		if isPos or isRot then
+			local joint = joints[d.Parent.Name] or {}
+			joints[d.Parent.Name] = joint
+			if isPos then
+				joint.Pos = d
+			else
+				joint.Rot = d
+			end
+			local curves = d:IsA("RotationCurve") and { d } or { d:X(), d:Y(), d:Z() }
+			for _, c in ipairs(curves) do
+				local keys = c:GetKeys()
+				if #keys > 0 then
+					length = math.max(length, keys[#keys].Time)
+				end
+			end
+		end
+	end
+
+	local seq = {}
+	local steps = math.max(math.ceil(length * 30), 1)
+	for i = 0, steps do
+		local t = math.min(i / 30, length)
+		local entry = { Time = t, Data = {} }
+		for name, joint in pairs(joints) do
+			local cf = CFrame.new()
+			if joint.Pos then
+				cf = CFrame.new(joint.Pos:X():GetValueAtTime(t) or 0,joint.Pos:Y():GetValueAtTime(t) or 0,joint.Pos:Z():GetValueAtTime(t) or 0)
+			end
+			if joint.Rot then
+				if joint.Rot:IsA("RotationCurve") then
+					cf = cf * joint.Rot:GetValueAtTime(t)
+				else
+					cf = cf * joint.Rot:GetRotationAtTime(t)
+				end
+			end
+			entry.Data[name] = {CFrame = cf,Easing = "Linear",Direction = Enum.EasingDirection.Out,}
+		end
+		table.insert(seq, entry)
+	end
+
+	return seq, curveAnim.Loop
+end
+
+local function BuildMotorMap(rig)
+	local map, lower = {}, {}
+	for _, m in ipairs(rig:GetDescendants()) do
+		if m:IsA("Motor6D") then
+			map[m.Name] = m
+			lower[string.lower(m.Name)] = m
+		end
+	end
+	return map, lower
+end
+
+local function FindMotor(poseName, map, lower)
+	local match = Map[poseName] or poseName
+	return map[match] or lower[string.lower(match)]
+end
+
+local function BuildTracks(seq, map, lower)
+	local tracks = {}
+	local byMotor = {}
+
+	for _, frame in ipairs(seq) do
+		for joint, data in pairs(frame.Data) do
+			local motor = FindMotor(joint, map, lower)
+
+			if motor then
+				local track = byMotor[motor]
+
+				if not track then
+					track = { Motor = motor, Frames = {}, Index = 1 }
+					byMotor[motor] = track
+					table.insert(tracks, track)
+				end
+
+				table.insert(track.Frames, {
+					Time = frame.Time,
+					CFrame = data.CFrame,
+					Easing = data.Easing,
+					Direction = data.Direction,
+				})
+			end
+		end
+	end
+
+	return tracks
+end
+
+local function SampleTrack(track, time)
+	local frames = track.Frames
+	local count = #frames
+	local index = track.Index
+
+	if frames[index].Time > time then
+		index = 1
+	end
+
+	while index < count and frames[index + 1].Time <= time do
+		index += 1
+	end
+
+	track.Index = index
+
+	local prev = frames[index]
+	local nextFrame = frames[index + 1]
+
+	if not nextFrame or time <= prev.Time then
+		return prev.CFrame
+	end
+
+	local alpha = math.clamp((time - prev.Time) / (nextFrame.Time - prev.Time), 0, 1)
+
+	return prev.CFrame:Lerp(nextFrame.CFrame, Ease(alpha, nextFrame.Easing, nextFrame.Direction))
+end
+
+local AnimPlayer = {}
+AnimPlayer.__index = AnimPlayer
+
+function AnimPlayer.new(rig, kfs, fadeIn, fadeOut)
+	local self = setmetatable({}, AnimPlayer)
+
+	self.rig = rig
+	self.seq, self.looped = ConvertToTable(kfs)
+	self.map, self.lower = BuildMotorMap(rig)
+	self.tracks = BuildTracks(self.seq, self.map, self.lower)
+
+	for _, motor in pairs(self.map) do
+		if not RestC0[motor] then
+			RestC0[motor] = motor.C0
+		end
+	end
+
+	self.time = 0
+	self.speed = 1
+	self.playing = false
+
+	self.fadeIn = fadeIn
+	self.fadeOut = fadeOut
+	self.weight = 0
+	self.age = 0
+	self.stopping = false
+	self.stopTime = 0
+	self.stopWeight = 0
+	self.start = {}
+
+	self.length = 0
+
+	if #self.seq > 0 then
+		self.length = self.seq[#self.seq].Time
+	end
+
+	return self
+end
+
+function AnimPlayer:Play(speed, loop)
+	if self.playing then
+		return
+	end
+
+	if #self.tracks == 0 then
+		return
+	end
+
+	self.playing = true
+	self.speed = speed or 1
+	self.looped = (loop == nil) and true or loop
+	self.time = 0
+
+	for _, track in ipairs(self.tracks) do
+		track.Index = 1
+		self.start[track.Motor] = track.Motor.C0
+	end
+
+	self.conn = RunService.RenderStepped:Connect(function(dt)
+		if not self.playing then
+			return
+		end
+
+		self:Step(dt)
+	end)
+end
+
+function AnimPlayer:Step(dt)
+	self.time += dt * self.speed
+
+	if self.time >= self.length then
+		if self.looped and self.length > 0 then
+			self.time = self.time % self.length
+		else
+			self.time = self.length
+			self:Stop()
+		end
+	end
+
+	self:UpdateWeight(dt)
+
+	if self.stopping and self.weight <= 0 then
+		self:Finish()
+		return
+	end
+
+	self:UpdatePose()
+end
+
+function AnimPlayer:UpdateWeight(dt)
+	if self.stopping then
+		self.stopTime += dt
+
+		if self.fadeOut <= 0 or self.stopTime >= self.fadeOut then
+			self.weight = 0
+		else
+			self.weight = self.stopWeight * (1 - self.stopTime / self.fadeOut)
+		end
+	else
+		self.age += dt
+
+		if self.fadeIn <= 0 or self.age >= self.fadeIn then
+			self.weight = 1
+		else
+			self.weight = self.age / self.fadeIn
+		end
+	end
+end
+
+function AnimPlayer:UpdatePose()
+	local weight = self.weight
+	local time = self.time
+
+	for _, track in ipairs(self.tracks) do
+		local motor = track.Motor
+		local rest = RestC0[motor]
+		local target = rest * SampleTrack(track, time)
+
+		if weight >= 1 then
+			motor.C0 = target
+		else
+			motor.C0 = (self.start[motor] or rest):Lerp(target, weight)
+		end
+	end
+end
+
+function AnimPlayer:Stop(fadeOut)
+	if not self.playing or self.stopping then
+		return
+	end
+
+	self.stopping = true
+	self.stopTime = 0
+	self.stopWeight = self.weight
+	self.fadeOut = fadeOut or self.fadeOut
+	self.start = {}
+end
+
+function AnimPlayer:Halt()
+	self.playing = false
+
+	if self.conn then
+		self.conn:Disconnect()
+		self.conn = nil
+	end
+end
+
+function AnimPlayer:Finish()
+	self:Halt()
+
+	for _, track in ipairs(self.tracks) do
+		track.Motor.C0 = RestC0[track.Motor]
+	end
+
+	if self.onEnd then
+		self.onEnd()
+	end
+end
+
+local function disableDefaultAnimations(char)
+	if not hum then return end
+	for _, track in ipairs(hum:GetPlayingAnimationTracks()) do
+		track:Stop(0)
+	end
+	local animScript = char:FindFirstChild("Animate")
+	if animScript then animScript.Disabled = true end
+	local animator = hum:FindFirstChildOfClass("Animator")
+	if animator then
+		for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+			track:Stop(0)
+		end
+	end
+end
+
+getgenv().Animator6D = function(idOrInstance, speed, looped, fadeIn, fadeOut)
+	local kfs
+	if typeof(idOrInstance) == "Instance" then
+		kfs = (idOrInstance:IsA("KeyframeSequence") or idOrInstance:IsA("CurveAnimation")) and idOrInstance or idOrInstance:FindFirstChildOfClass("KeyframeSequence") or idOrInstance:FindFirstChildOfClass("CurveAnimation")
+	else
+		local asset = LoadLocalAsset(idOrInstance)
+		if asset then
+			kfs = asset:FindFirstChildOfClass("KeyframeSequence") or asset:FindFirstChildOfClass("CurveAnimation") or asset
+		end
+	end
+
+	if not kfs then
+		warn("[Animator6D] yo sorry could not load animation:", idOrInstance)
+		return
+	end
+
+	disableDefaultAnimations(character)
+
+	if getgenv().currentAnimator6D then
+		pcall(function()
+			getgenv().currentAnimator6D:Halt()
+		end)
+	end
+
+	local anim = AnimPlayer.new(character, kfs, fadeIn or DefaultFadeIn, fadeOut or DefaultFadeOut)
+	getgenv().currentAnimator6D = anim
+	anim:Play(speed or 1, looped)
+
+	return anim.length
+end
+
+getgenv().Animator6DStop = function(fadeOut)
+	local anim = getgenv().currentAnimator6D
+	getgenv().currentAnimator6D = nil
+
+	local function restore()
+		local char = game.Players.LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+		if hum and not hum:FindFirstChildOfClass("Animator") then
+			Instance.new("Animator", hum)
+		end
+
+		local animate = char and char:FindFirstChild("Animate")
+		if animate then
+			animate.Disabled = false
+		end
+
+		if hum then
+			hum:ChangeState(Enum.HumanoidStateType.Running)
+		end
+	end
+
+	if anim and anim.playing then
+		anim.onEnd = restore
+		anim:Stop(fadeOut)
+	else
+		restore()
+	end
+end
+
+warn("[Animator6D Pro V4] ya.. Allah hotbar")
+pcall(function()
+	game:GetService("StarterGui"):SetCore("SendNotification", {
+		Title = "Animator6D Pro V4",
+		Text = "Loaded with Local Cache Support!",
+		Duration = 5
+	})
+end)
